@@ -194,7 +194,16 @@ typedef struct { // global data structure for kt_pipeline()
     kseq_t *ks;
     kc_c4x_t *h;
     const reference_index_t *reference;
+    int status;              // last kseq_read() result; < -1 stops the pipeline
+    int file_number;         // 1-based, for progress lines
+    uint64_t reads, bases;   // every record read, including ones shorter than k
+    time_t last_report;
 } pldat_t;
+
+/* Seconds between "so far" progress lines while one file is being counted. */
+#ifndef COUNT_PROGRESS_SECONDS
+#define COUNT_PROGRESS_SECONDS 5
+#endif
 
 typedef struct { // data structure for each step in kt_pipeline()
     pldat_t *p;
@@ -233,10 +242,20 @@ static void *worker_pipeline(void *data, int step, void *in) // callback for kt_
     if (step == 0) { // step 1: read a block of sequences
         int ret;
         stepdat_t *s;
+        if (p->status < -1) return 0; // a malformed record ends the file
         CALLOC(s, 1);
         s->p = p;
         while ((ret = kseq_read(p->ks)) >= 0) {
             int l = p->ks->seq.l;
+            ++p->reads;
+            p->bases += (uint64_t)l;
+            if ((p->reads & 0xFFFF) == 0) {
+                time_t now = time(NULL);
+                if (now - p->last_report >= COUNT_PROGRESS_SECONDS) {
+                    fprintf(stderr, "Counting NGS file %d: %" PRIu64 " reads so far\n", p->file_number, p->reads);
+                    p->last_report = now;
+                }
+            }
             if (l < p->k) continue;
             if (s->n == s->m) {
                 s->m = s->m < 16? 16 : s->m + (s->n>>1);
@@ -251,6 +270,7 @@ static void *worker_pipeline(void *data, int step, void *in) // callback for kt_
             if (s->sum_len >= p->block_len)
                 break;
         }
+        if (ret < 0) p->status = ret;
         if (s->sum_len == 0) free(s);
         else return s;
     } else if (step == 1) { // step 2: extract k-mers
@@ -285,27 +305,83 @@ static void *worker_pipeline(void *data, int step, void *in) // callback for kt_
 
 
 
+/* Why a FASTA/FASTQ stream stopped early, or NULL when it reached a clean end.
+ * kseq reports a malformed FASTQ record as -2; zlib reports a truncated gzip
+ * member as Z_BUF_ERROR and corrupt data as Z_DATA_ERROR. Either way the records
+ * after that point were never read, so every count derived from them is short. */
+static const char *sequence_input_error(gzFile fp, int status, const char *path)
+{
+    int zerr = Z_OK;
+    const char *message = gzerror(fp, &zerr);
+    if (zerr == Z_BUF_ERROR) return "unexpected end of file (truncated gzip?)";
+    if (zerr != Z_OK && zerr != Z_STREAM_END) {
+        /* zlib prefixes its message with "<path>: "; the caller names the file. */
+        size_t n = strlen(path);
+        if (message && strncmp(message, path, n) == 0 && strncmp(message + n, ": ", 2) == 0) message += n + 2;
+        return message && *message ? message : "decompression error";
+    }
+    if (status == -2) return "malformed FASTQ record (quality and sequence lengths differ)";
+    if (status < -2) return "read error";
+    return NULL;
+}
+
+typedef enum { COUNT_OK = 0, COUNT_OPEN_FAILED, COUNT_READ_FAILED } count_status_t;
+
+/* Room for a long path, the reason and the kernel's restart advice. */
+#define COUNT_ERROR_SIZE 4608
+
 /* Count the k-mers of NGS file $fn into a sharded saturating-count hash set.
- * When $h is NULL a fresh table with 1<<p shards is allocated (the first file);
+ * When *$h is NULL a fresh table with 1<<p shards is allocated (the first file);
  * otherwise the existing table is extended in place (incremental counting of
- * additional files). Returns the table, or NULL if $fn cannot be opened. */
-static kc_c4x_t *count_file_into(const char *fn, kc_c4x_t *h, int k, int p,
-                                 int block_size, int n_thread, int read_len, const reference_index_t *reference)
+ * additional files). $file_number labels the progress lines on stderr.
+ *
+ * COUNT_READ_FAILED means the file was truncated or malformed: *$h then holds
+ * the counts of every record before the error and must not be reported as if
+ * the file had been read. $err receives a message naming the file. */
+static count_status_t count_file_into(const char *fn, kc_c4x_t **h, int k, int p,
+                                      int block_size, int n_thread, int read_len, const reference_index_t *reference,
+                                      int file_number, char *err, size_t err_size)
 {
     pldat_t pl;
     gzFile fp;
-    if ((fp = gzopen(fn, "r")) == 0) return 0;
+    fprintf(stderr, "Counting NGS file %d ......\n", file_number);
+    if ((fp = gzopen(fn, "r")) == 0) {
+        snprintf(err, err_size, "could not open NGS file %s", fn);
+        return COUNT_OPEN_FAILED;
+    }
+    memset(&pl, 0, sizeof(pl));
     pl.ks = kseq_init(fp);
     pl.k = k;
     pl.read_len = read_len > k ? read_len : k;
     pl.n_thread = n_thread;
-    pl.h = h ? h : c4x_init(p);
+    pl.h = *h ? *h : c4x_init(p);
     pl.reference = reference;
     pl.block_len = block_size;
+    pl.file_number = file_number;
+    pl.last_report = time(NULL);
     kt_pipeline(3, worker_pipeline, &pl, 3);
+    *h = pl.h;
+    /* gzerror()'s message belongs to the stream, so format it before gzclose(). */
+    const char *problem = sequence_input_error(fp, pl.status, fn);
+    if (problem) snprintf(err, err_size, "could not read NGS file %s: %s after %" PRIu64 " reads", fn, problem, pl.reads);
     kseq_destroy(pl.ks);
     gzclose(fp);
-    return pl.h;
+    if (problem) return COUNT_READ_FAILED;
+    fprintf(stderr, "Counted NGS file %d: %" PRIu64 " reads, %" PRIu64 " bases\n", file_number, pl.reads, pl.bases);
+    return COUNT_OK;
+}
+
+/* Count every NGS file in order, stopping at the first one that cannot be read. */
+static count_status_t count_files_into(char **files, int file_count, kc_c4x_t **h, int k, int p, int block_size,
+                                       int n_thread, int read_len, const reference_index_t *reference,
+                                       char *err, size_t err_size)
+{
+    for (int i = 0; i < file_count; ++i) {
+        count_status_t status = count_file_into(files[i], h, k, p, block_size, n_thread, read_len, reference,
+                                                i + 1, err, err_size);
+        if (status != COUNT_OK) return status;
+    }
+    return COUNT_OK;
 }
 
 // Add a structure to store ratio range information
@@ -420,12 +496,15 @@ static double coverage_ratio(int a, int b);
 // Build the evaluation cache in one pass: per-strand min coverage and max
 // adjacent ratio, the distinct-target-k-mer coverage histogram, the sequencing
 // coverage histogram, and (once) the optional cov_details / cov_ratios /
-// ratio_range outputs. Returns 0 on success, -1 if $fn cannot be opened.
+// ratio_range outputs. Returns 0 on success, -1 if $fn cannot be opened, and -2
+// with $err set if it is truncated or malformed (the cache is then freed).
 static int build_eval_cache(eval_cache_t *cache, const char *fn, int k, kc_c4x_t *h,
                             int skip_ratios, int primer_len, FILE *cov_details_fp, FILE *cov_ratios_fp,
-                            ratio_range_t *ratio_range, const reference_index_t *reference)
+                            ratio_range_t *ratio_range, const reference_index_t *reference,
+                            char *err, size_t err_size)
 {
     gzFile fp;
+    int status;
     if ((fp = gzopen(fn, "r")) == 0) return -1;
     kseq_t *ks = kseq_init(fp);
     uint64_t mask = (1ULL << k * 2) - 1;
@@ -443,7 +522,7 @@ static int build_eval_cache(eval_cache_t *cache, const char *fn, int k, kc_c4x_t
     int coverages_cap = 0;
     kmer_set_t seen = {0}; // reusable per-strand dedup scratch (O(n) vs O(n^2))
 
-    while (kseq_read(ks) >= 0) {
+    while ((status = kseq_read(ks)) >= 0) {
         int idx = cache->strand_num++;
         if (idx >= cache->strand_cap) {
             cache->strand_cap = cache->strand_cap ? cache->strand_cap * 2 : 256;
@@ -517,8 +596,14 @@ static int build_eval_cache(eval_cache_t *cache, const char *fn, int k, kc_c4x_t
     free(coverages);
     kmer_set_destroy(&seen);
     c4x_destroy(tracker);
+    const char *problem = sequence_input_error(fp, status, fn);
+    if (problem) snprintf(err, err_size, "could not read strand file %s: %s after %d records", fn, problem, cache->strand_num);
     kseq_destroy(ks);
     gzclose(fp);
+    if (problem) {
+        free_eval_cache(cache);
+        return -2;
+    }
 
     for (int j = 0; j < 1 << h->p; ++j) { // sequencing-hash coverage histogram
         kc_c4_t *g = h->h[j];
@@ -541,11 +626,10 @@ static long long suffix_at(const long long *suffix, long idx) {
     return suffix[idx];
 }
 
-int kc_c4x_t_size(kc_c4x_t *h, int p){
-    int total_size = 0, i;
-    for(i = 0; i < 1<<p; ++i) {
-        total_size = total_size + kh_size(h->h[i]);
-    }
+/* Distinct keys across all shards; 64-bit because deep runs exceed INT_MAX. */
+static uint64_t kc_c4x_t_size(kc_c4x_t *h, int p){
+    uint64_t total_size = 0;
+    for (int i = 0; i < 1<<p; ++i) total_size += kh_size(h->h[i]);
     return total_size;
 }
 
@@ -1087,7 +1171,7 @@ static uint64_t reference_observed_keys(kc_c4x_t *h)
 static void emit_summary_json(kc_c4x_t *h, int k, int n_thread, int read_len, int file_count, char **files, const reference_index_t *reference)
 {
     fprintf(stdout, "{\"type\":\"summary\",\"k\":%d,\"threads\":%d,\"readLength\":%d,", k, n_thread, read_len);
-    fprintf(stdout, "\"distinctKmers\":%" PRIu64 ",", reference ? reference_observed_keys(h) : (uint64_t)kc_c4x_t_size(h, h->p));
+    fprintf(stdout, "\"distinctKmers\":%" PRIu64 ",", reference ? reference_observed_keys(h) : kc_c4x_t_size(h, h->p));
     fprintf(stdout, "\"totalKmerCoverage\":%llu,", kc_c4x_total_abundance(h));
     emit_file_array(file_count, files);
     emit_reference_metadata(stdout, reference);
@@ -1098,7 +1182,7 @@ static void emit_summary_json(kc_c4x_t *h, int k, int n_thread, int read_len, in
 static void emit_ready_json(kc_c4x_t *h, int k, int n_thread, int read_len, int file_count, char **files, const reference_index_t *reference)
 {
     fprintf(stdout, "{\"type\":\"ready\",\"mode\":\"interactive\",\"k\":%d,\"threads\":%d,\"readLength\":%d,", k, n_thread, read_len);
-    fprintf(stdout, "\"distinctKmers\":%" PRIu64 ",\"totalKmerCoverage\":%llu,", reference ? reference_observed_keys(h) : (uint64_t)kc_c4x_t_size(h, h->p), kc_c4x_total_abundance(h));
+    fprintf(stdout, "\"distinctKmers\":%" PRIu64 ",\"totalKmerCoverage\":%llu,", reference ? reference_observed_keys(h) : kc_c4x_t_size(h, h->p), kc_c4x_total_abundance(h));
     emit_file_array(file_count, files);
     emit_reference_metadata(stdout, reference);
     fprintf(stdout, "}\n");
@@ -1593,7 +1677,8 @@ static void emit_batch_query_json(kc_c4x_t *h, int k, const char *file, int prim
     json_string(stdout, file);
     fprintf(stdout, ",\"k\":%d,\"primerFront\":%d,\"primerBack\":%d,\"rows\":[", k, primer_front, primer_back);
 
-    while (kseq_read(ks) >= 0) {
+    int read_status;
+    while ((read_status = kseq_read(ks)) >= 0) {
         int raw_len = (int)ks->seq.l;
         int start = primer_front < raw_len ? primer_front : raw_len;
         int end = raw_len - primer_back;
@@ -1645,6 +1730,13 @@ static void emit_batch_query_json(kc_c4x_t *h, int k, const char *file, int prim
     }
 
     fprintf(stdout, "],\"total\":%d,\"ok\":%d,\"skipped\":%d,\"errors\":%d", index, ok, skipped, errors);
+    /* Rows were streamed as they were read, so a truncated file is reported
+     * alongside them rather than by discarding the rows already written. */
+    const char *problem = sequence_input_error(fp, read_status, file);
+    if (problem) {
+        fprintf(stdout, ",\"inputError\":");
+        json_string(stdout, problem);
+    }
     emit_reference_metadata(stdout, reference);
     fprintf(stdout, "}\n");
     fflush(stdout);
@@ -1733,10 +1825,13 @@ static void dq_table_free(dq_table_t *t)
     memset(t, 0, sizeof(*t));
 }
 
-/* Returns 0, or -1 when the reference cannot be opened. */
+/* Returns 0; -1 when the reference cannot be opened; -2 with $err set when it is
+ * truncated or malformed, in which case the table is freed. */
 static int dq_table_load(dq_table_t *t, kc_c4x_t *h, int k, const char *file,
-                         int primer_front, int index_len, int path_len, int n_thread)
+                         int primer_front, int index_len, int path_len, int n_thread,
+                         char *err, size_t err_size)
 {
+    int read_status;
     memset(t, 0, sizeof(*t));
     gzFile fp = gzopen(file, "r");
     if (fp == 0) return -1;
@@ -1747,7 +1842,7 @@ static int dq_table_load(dq_table_t *t, kc_c4x_t *h, int k, const char *file,
     t->path_kmers = path_len + 1;
     t->seed_kmer = primer_front + index_len - k;
     t->needed_length = primer_front + index_len + path_len;
-    while (kseq_read(ks) >= 0) {
+    while ((read_status = kseq_read(ks)) >= 0) {
         if (t->n == t->capacity) {
             t->capacity = t->capacity ? t->capacity * 2 : 1024;
             REALLOC(t->names, t->capacity);
@@ -1770,8 +1865,14 @@ static int dq_table_load(dq_table_t *t, kc_c4x_t *h, int k, const char *file,
                 break;
             }
     }
+    const char *problem = sequence_input_error(fp, read_status, file);
+    if (problem) snprintf(err, err_size, "could not read strand file %s: %s after %d records", file, problem, t->n);
     kseq_destroy(ks);
     gzclose(fp);
+    if (problem) {
+        dq_table_free(t);
+        return -2;
+    }
     if (t->n > 0) {
         MALLOC(t->coverage, (size_t)t->n * t->path_kmers);
         MALLOC(t->successors, (size_t)t->n * 4);
@@ -1972,8 +2073,11 @@ static void emit_decodability_query_json(kc_c4x_t *h, int k, int n_thread, char 
     }
 
     dq_table_t table;
-    if (dq_table_load(&table, h, k, file, primer_front, index_len, path_len, n_thread) != 0) {
-        emit_error_json("could not open decodability reference file");
+    char load_err[COUNT_ERROR_SIZE];
+    int loaded = dq_table_load(&table, h, k, file, primer_front, index_len, path_len, n_thread,
+                               load_err, sizeof(load_err));
+    if (loaded != 0) {
+        emit_error_json(loaded == -1 ? "could not open decodability reference file" : load_err);
         free(results);
         return;
     }
@@ -2010,29 +2114,18 @@ static int run_interactive_kernel(int argc, char *argv[], int first_file, int k,
         loaded_files[i] = copy_string(argv[first_file + i]);
     }
 
-    fprintf(stderr, "Counting NGS file 1 ......\n");
-    kc_c4x_t *first = count_file_into(argv[first_file], h, k, p, block_size, n_thread, read_len, reference);
-    if (first == NULL) {
-        fprintf(stderr, "Error: could not open NGS file %s\n", argv[first_file]);
-        c4x_destroy(h);
-        for (int i = 0; i < file_count; ++i) free(loaded_files[i]);
-        free(loaded_files);
-        return 1;
-    }
-    h = first;
-
-    for (int i = first_file + 1; i < argc; ++i) {
-        kc_c4x_t *next;
-        fprintf(stderr, "Counting NGS file %d ......\n", i - first_file + 1);
-        next = count_file_into(argv[i], h, k, p, block_size, n_thread, read_len, reference);
-        if (next == 0) {
-            fprintf(stderr, "Error: could not open NGS file %s\n", argv[i]);
+    {
+        char count_err[COUNT_ERROR_SIZE];
+        if (count_files_into(argv + first_file, file_count, &h, k, p, block_size, n_thread, read_len, reference,
+                             count_err, sizeof(count_err)) != COUNT_OK) {
+            /* The JSON line lets a client show the reason instead of an exit code. */
+            fprintf(stderr, "Error: %s\n", count_err);
+            emit_error_json(count_err);
             c4x_destroy(h);
-            for (int j = 0; j < file_count; ++j) free(loaded_files[j]);
+            for (int i = 0; i < file_count; ++i) free(loaded_files[i]);
             free(loaded_files);
             return 1;
         }
-        h = next;
     }
 
     emit_ready_json(h, k, n_thread, read_len, file_count, loaded_files, reference);
@@ -2065,19 +2158,25 @@ static int run_interactive_kernel(int argc, char *argv[], int first_file, int k,
         } else if (command_equals(cmd, "summary")) {
             emit_summary_json(h, k, n_thread, read_len, file_count, loaded_files, reference);
         } else if (command_equals(cmd, "addFile") || command_equals(cmd, "add") || command_equals(cmd, "countFile")) {
-            kc_c4x_t *next;
             char *file_arg = trim_left(arg);
             trim_right(file_arg);
             if (*file_arg == '\0') {
                 emit_error_json("addFile requires an NGS FASTA/FASTQ file path");
             } else {
-                fprintf(stderr, "Counting NGS file %d ......\n", file_count + 1);
-                next = count_file_into(file_arg, h, k, p, block_size, n_thread, read_len, reference);
-                if (next == 0) {
-                    snprintf(err, sizeof(err), "could not open NGS file %s", file_arg);
-                    emit_error_json(err);
+                char count_err[COUNT_ERROR_SIZE];
+                count_status_t status = count_file_into(file_arg, &h, k, p, block_size, n_thread, read_len, reference,
+                                                        file_count + 1, count_err, sizeof(count_err));
+                if (status == COUNT_OPEN_FAILED) {
+                    emit_error_json(count_err);
+                } else if (status == COUNT_READ_FAILED) {
+                    /* The records before the error are already in the index and
+                     * cannot be taken out again without recounting. */
+                    size_t used = strlen(count_err);
+                    snprintf(count_err + used, sizeof(count_err) - used,
+                             "; the reads before the error were added to the index, so restart the kernel without this file");
+                    fprintf(stderr, "Error: %s\n", count_err);
+                    emit_error_json(count_err);
                 } else {
-                    h = next;
                     if (file_count == file_cap) {
                         file_cap = file_cap < 4 ? 4 : file_cap + (file_cap >> 1);
                         REALLOC(loaded_files, file_cap);
@@ -2369,26 +2468,15 @@ static int analyzer_execute(const analyzer_options_t *options, int interactive, 
                 reference.target_keys, (uint64_t)1 << (reference.bloom->n_shift - 3), bloom_bits);
     }
    
-    fprintf(stderr, "Counting NGS file 1 ......\n");
-    kc_c4x_t *first = count_file_into(reads[0], h, k, p, block_size, n_thread, read_len, ref);
-    if (first == NULL) {
-        fprintf(stderr, "Error: could not open NGS file %s\n", reads[0]);
-        c4x_destroy(h);
-        bfc_bf_destroy(reference.bloom);
-        return 1;
-    }
-    h = first;
-
-    for (int file = 1; file < read_count; ++file) {
-        fprintf(stderr, "Counting NGS file %d ......\n", file + 1);
-        kc_c4x_t *next = count_file_into(reads[file], h, k, p, block_size, n_thread, read_len, ref);
-        if (next == NULL) {
-            fprintf(stderr, "Error: could not open NGS file %s\n", reads[file]);
+    {
+        char count_err[COUNT_ERROR_SIZE];
+        if (count_files_into(reads, read_count, &h, k, p, block_size, n_thread, read_len, ref,
+                             count_err, sizeof(count_err)) != COUNT_OK) {
+            fprintf(stderr, "Error: %s\n", count_err);
             c4x_destroy(h);
             bfc_bf_destroy(reference.bloom);
             return 1;
         }
-        h = next;
     }
 
     // Open coverage details file if output prefix is provided
@@ -2448,9 +2536,19 @@ static int analyzer_execute(const analyzer_options_t *options, int interactive, 
 
     // One pass over the strand file collects everything the grid needs.
     eval_cache_t cache;
-    if (build_eval_cache(&cache, reference_file, k, h, skip_ratios, primer_len,
-                         cov_details_fp, cov_ratios_fp, ratio_range, ref) != 0) {
-        fprintf(stderr, "Error: could not open strand file %s\n", reference_file);
+    char cache_err[COUNT_ERROR_SIZE];
+    int cache_status = build_eval_cache(&cache, reference_file, k, h, skip_ratios, primer_len,
+                                        cov_details_fp, cov_ratios_fp, ratio_range, ref, cache_err, sizeof(cache_err));
+    if (cache_status != 0) {
+        if (cache_status == -1) fprintf(stderr, "Error: could not open strand file %s\n", reference_file);
+        else fprintf(stderr, "Error: %s\n", cache_err);
+        if (ratio_range) free_ratio_range(ratio_range);
+        if (cov_details_fp) fclose(cov_details_fp);
+        if (cov_ratios_fp) fclose(cov_ratios_fp);
+        if (ratio_ranges_fp) fclose(ratio_ranges_fp);
+        if (smkdkn_fp) fclose(smkdkn_fp);
+        c4x_destroy(h);
+        bfc_bf_destroy(reference.bloom);
         return 1;
     }
     if (cache.strand_num == 0) {
@@ -2763,21 +2861,21 @@ int dstoreqc_decodability_command(int argc, char *argv[])
 
     const char *reference_file = argv[o.ind];
     kc_c4x_t *h = NULL;
-    for (int file = o.ind + 1; file < argc; ++file) {
-        fprintf(stderr, "Counting NGS file %d ......\n", file - o.ind);
-        kc_c4x_t *next = count_file_into(argv[file], h, k, KC_BITS, 10000000, n_thread, read_len, NULL);
-        if (next == NULL) {
-            fprintf(stderr, "Error: could not open NGS file %s\n", argv[file]);
-            c4x_destroy(h);
-            free(results);
-            return 1;
-        }
-        h = next;
+    char count_err[COUNT_ERROR_SIZE];
+    if (count_files_into(argv + o.ind + 1, argc - o.ind - 1, &h, k, KC_BITS, 10000000, n_thread, read_len, NULL,
+                         count_err, sizeof(count_err)) != COUNT_OK) {
+        fprintf(stderr, "Error: %s\n", count_err);
+        c4x_destroy(h);
+        free(results);
+        return 1;
     }
 
     dq_table_t table;
-    if (dq_table_load(&table, h, k, reference_file, primer_front, index_len, path_len, n_thread) != 0) {
-        fprintf(stderr, "Error: could not open strand file %s\n", reference_file);
+    int loaded = dq_table_load(&table, h, k, reference_file, primer_front, index_len, path_len, n_thread,
+                               count_err, sizeof(count_err));
+    if (loaded != 0) {
+        if (loaded == -1) fprintf(stderr, "Error: could not open strand file %s\n", reference_file);
+        else fprintf(stderr, "Error: %s\n", count_err);
         c4x_destroy(h);
         free(results);
         return 1;

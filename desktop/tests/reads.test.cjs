@@ -36,7 +36,7 @@ async function app(overrides = {}) {
   const calls = [];
   const api = {
     loadSecrets: async () => ({}), saveSecrets: async () => ({}),
-    onAnalyzerEvent() {}, onAiChatChunk() {}, onAiTool() {}, onAiProgress() {},
+    onAnalyzerEvent() {}, onAiChatChunk() {}, onAiTool() {}, onAiProgress() {}, onToolProgress() {},
     async startAnalyzer(config) {
       calls.push(JSON.parse(JSON.stringify(config)));
       return { ...config, type: "ready", distinctKmers: 10, totalKmerCoverage: config.files.length * 20 };
@@ -333,4 +333,53 @@ test("the replaced kernel's delayed exit cannot mark the new kernel as stopped",
   run('session.stop(); session = null; finishBuild();');
   await assert.rejects(canceled, /Analyzer session stopped/);
   assert.equal(children.length, 2, "clearing while the binary builds must prevent a later spawn");
+});
+
+test("counting progress shows in the status bar and kernel pill until the index is ready", async () => {
+  let emit;
+  const { api, get, run } = await app({ onAnalyzerEvent(callback) { emit = callback; } });
+  let resolve;
+  api.startAnalyzer = (config) => new Promise((done) => {
+    resolve = () => done({ ...config, type: "ready", distinctKmers: 1, totalKmerCoverage: 2 });
+  });
+  const loading = run('loadAnalyzer({ files: ["a.fastq", "b.fastq"], k: 8, threads: 1, readLength: 100 })');
+  emit({ kind: "countProgress", file: 2, reads: 12582912, done: false });
+  assert.equal(get("statusText").textContent, "Counting reads · file 2 of 2 · 12.6 M reads");
+  assert.equal(get("kernelPill").textContent, "Loading reads · file 2 of 2 · 12.6 M reads");
+  resolve();
+  await loading;
+  assert.equal(get("statusText").textContent, "Kernel running");
+  assert.match(get("kernelPill").textContent, /^Kernel · k=8/);
+  emit({ kind: "countProgress", file: 1, reads: 5, done: false });
+  assert.equal(get("statusText").textContent, "Kernel running", "late progress cannot relabel a loaded kernel");
+});
+
+test("a kernel that cannot read its reads says why, and its exit does not hide the reason", async () => {
+  let emit;
+  const { api, get, run } = await app({ onAnalyzerEvent(callback) { emit = callback; } });
+  emit({ kind: "exit", code: 139 });
+  assert.equal(get("statusText").textContent, "Kernel exited: 139", "a serving kernel's crash is reported");
+  api.startAnalyzer = async () => {
+    throw new Error("Error invoking remote method 'analyzer:start': Error: could not read NGS file b.fastq: unexpected end of file (truncated gzip?) after 995 reads");
+  };
+  await run('loadAnalyzer({ files: ["b.fastq"], k: 8, threads: 1, readLength: 100 })');
+  emit({ kind: "exit", code: 1 });
+  assert.equal(get("statusText").textContent, "Kernel failed to start");
+  assert.match(get("batchResult").innerHTML, /error-card.*could not read NGS file b\.fastq: unexpected end of file/);
+  assert.doesNotMatch(get("batchResult").innerHTML, /Error invoking remote method/);
+});
+
+test("the dev build check covers every C source and header, including new ones", () => {
+  const path = require("node:path");
+  const electron = { app: { isPackaged: false, setName() {}, getPath: () => __dirname, on() {}, whenReady: () => ({ then() {} }) } };
+  const context = vm.createContext({
+    exports: {}, process, Buffer, console, setTimeout() {}, clearTimeout() {},
+    __dirname: path.dirname(require.resolve("../dist/main.js")),
+    require: (name) => name === "electron" ? electron : rendererRequire(name)
+  });
+  vm.runInContext(readFileSync(require.resolve("../dist/main.js"), "utf8"), context);
+  const sources = vm.runInContext("toolSources()", context).map((file) => path.relative(path.resolve(__dirname, "..", ".."), file));
+  for (const file of ["dstoreqc_decodability.h", "dstoreqc_analyzer.c", "dstoreqc_core.h", "kseq.h", "Makefile", path.join("vendor", "bfc", "bbf.c")]) {
+    assert.ok(sources.includes(file), `${file} is watched`);
+  }
 });

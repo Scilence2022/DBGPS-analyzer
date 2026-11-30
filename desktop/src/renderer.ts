@@ -24,6 +24,7 @@ import {
 import { adjacentFoldChanges, describeFoldEdge, foldAxisCap, formatFold, type FoldEdge } from "./fold-change";
 import { analyzerScope, type AnalyzerConfig, type AnalyzerScope, type AnalyzerSummaryResult } from "./analyzer-config";
 import { failureLabel, failureRows, hotspotKmers, hotspotShare, parseWaivedKmers, shouldOfferWaiver } from "./decoder-readiness";
+import { describeCountProgress, type CountProgress } from "./count-progress";
 
 declare global {
   interface Window {
@@ -466,6 +467,9 @@ let analyzerReady = false;
 let analyzerLoading = false;
 let readsClearing = false;
 let readIndexGeneration = 0;
+// Latest counting progress while reads load, and how many files the count covers.
+let countingProgress = "";
+let countingFiles = 0;
 let loadedScope: AnalyzerScope = {};
 let queryMode: "kmer" | "index" | "sequence" = "kmer";
 let latestResult: AnalyzerResult | null = null;
@@ -1020,7 +1024,7 @@ function renderInputsBar() {
   elements.kernelPill.className = "kernel-pill";
   if (analyzerLoading) {
     elements.kernelPill.classList.add("loading");
-    elements.kernelPill.textContent = "Loading reads…";
+    elements.kernelPill.textContent = countingProgress ? `Loading reads · ${countingProgress}` : "Loading reads…";
   } else if (analyzerReady && kernelLoaded) {
     elements.kernelPill.classList.add(mismatch.length ? "stale" : "ready");
     elements.kernelPill.textContent = `Kernel · k=${kernelLoaded.k} · ${formatNumber(kernelLoaded.files)} read file${kernelLoaded.files === 1 ? "" : "s"}`;
@@ -1901,6 +1905,8 @@ async function addSequencingFiles() {
   analyzerLoading = true;
   clearReadIndexResults();
   const generation = readIndexGeneration;
+  countingProgress = "";
+  countingFiles = selectedFiles.length + newFiles.length;
   setAnalyzerReady(true);
   setStatus(`Counting ${formatNumber(newFiles.length)} additional NGS file${newFiles.length === 1 ? "" : "s"}`, "running");
 
@@ -1920,9 +1926,11 @@ async function addSequencingFiles() {
     appendLog(message);
     setStatus("Failed to add sequencing files", "error");
     setAnalyzerReady(false);
+    showKernelFailure(`Adding reads stopped the kernel: ${errMessage(error)}`);
   } finally {
     if (generation === readIndexGeneration) {
       analyzerLoading = false;
+      countingProgress = "";
       setAnalyzerReady(analyzerReady);
     }
   }
@@ -2049,6 +2057,8 @@ async function loadAnalyzer(config: AnalyzerConfig) {
   analyzerLoading = true;
   clearReadIndexResults();
   const generation = readIndexGeneration;
+  countingProgress = "";
+  countingFiles = config.files.length;
   setAnalyzerReady(false);
   setStatus("Counting sequencing k-mer table", "running");
 
@@ -2069,11 +2079,22 @@ async function loadAnalyzer(config: AnalyzerConfig) {
     appendLog(message);
     setStatus("Kernel failed to start", "error");
     setAnalyzerReady(false);
+    showKernelFailure(`The kernel could not load the reads: ${errMessage(error)}`);
   } finally {
     if (generation === readIndexGeneration) {
       analyzerLoading = false;
+      countingProgress = "";
       setAnalyzerReady(analyzerReady);
     }
+  }
+}
+
+// The reason belongs where the user is looking (Batch QC or Interactive), not
+// only in the log: a damaged read file is named here with what went wrong.
+function showKernelFailure(message: string) {
+  for (const view of [ui.batchResult, elements.resultView]) {
+    view.className = "result-view";
+    view.innerHTML = `<div class="error-card">${escapeHtml(message)}</div>`;
   }
 }
 
@@ -4076,13 +4097,21 @@ document.addEventListener("keydown", (event) => {
 window.dstoreqc.onAnalyzerEvent((event) => {
   const payload = event as { kind?: string; line?: string; code?: number | null; done?: number; total?: number };
   if (payload.kind === "stderr" && payload.line) appendLog(payload.line);
+  if (payload.kind === "countProgress" && analyzerLoading && !readsClearing) {
+    countingProgress = describeCountProgress(event as CountProgress, countingFiles || undefined);
+    setStatus(`Counting reads · ${countingProgress}`, "running");
+    renderInputsBar();
+  }
   if (payload.kind === "batchProgress" && batchRunning) {
     ui.batchProgress.textContent = `${formatNumber(payload.done || 0)} / ${formatNumber(payload.total || 0)} done`;
   }
   if (payload.kind === "exit" && !readsClearing) {
+    // Only a kernel that was serving queries exited unexpectedly; a failed load or
+    // a stop has already said why, and that message must stay.
+    const unexpected = analyzerReady && !analyzerLoading;
     setAnalyzerReady(false);
     elements.startButton.disabled = false;
-    setStatus(`Kernel exited: ${payload.code ?? ""}`.trim());
+    if (unexpected) setStatus(`Kernel exited: ${payload.code ?? ""}`.trim(), payload.code ? "error" : "idle");
   }
 });
 
@@ -4174,7 +4203,11 @@ let batchPrimerBackUsed = DEFAULT_PRIMER;
 const BATCH_PAGE_SIZE = 100;
 
 function errMessage(error: unknown) {
-  return cleanIpcError(error instanceof Error ? error.message : String(error));
+  // Duck-typed, so an Error from another realm keeps its plain message too.
+  const message = error && typeof error === "object" && typeof (error as { message?: unknown }).message === "string"
+    ? (error as { message: string }).message
+    : String(error);
+  return cleanIpcError(message);
 }
 function truncateText(value: string, max: number) {
   return value.length > max ? `${value.slice(0, max)}\n… (truncated)` : value;
@@ -4206,6 +4239,82 @@ async function pickOneFile(): Promise<string> {
   return files[0] || "";
 }
 
+// ---- Long-running CLI jobs (Cross-links, Seq-Filter, Report) ----
+// Each shows what the C tool is doing, how long it has run, and a Cancel button
+// that stops the process. Without reads these finish in seconds; a report that
+// counts many reads can run for many minutes.
+type ToolJob = "links" | "filter" | "report";
+const toolRuns = new Map<ToolJob, { started: number; files: number; timer: number }>();
+
+function toolTarget(job: ToolJob) {
+  return job === "links" ? ui.linksResult : job === "filter" ? ui.filterResult : ui.reportResult;
+}
+
+function formatElapsed(ms: number) {
+  const seconds = Math.max(0, Math.floor(ms / 1000));
+  return seconds < 60 ? `${seconds} s` : `${Math.floor(seconds / 60)} min ${String(seconds % 60).padStart(2, "0")} s`;
+}
+
+function startToolRun(job: ToolJob, label: string, files = 0) {
+  finishToolRun(job);
+  const target = toolTarget(job);
+  target.classList.remove("empty-state");
+  target.innerHTML = `<div class="tool-running" data-tool-job="${job}">
+      <div class="tool-running-head">
+        <span class="tool-spinner" aria-hidden="true"></span>
+        <strong>${escapeHtml(label)}</strong>
+        <span class="tool-elapsed muted">0 s</span>
+        <button type="button" class="secondary-button tool-cancel" data-tool-cancel="${job}"><i data-lucide="x"></i><span>Cancel</span></button>
+      </div>
+      <div class="tool-progress muted" aria-live="polite">Starting…</div>
+    </div>`;
+  renderIcons();
+  const started = Date.now();
+  const timer = window.setInterval(() => {
+    const elapsed = target.querySelector<HTMLElement>(`[data-tool-job="${job}"] .tool-elapsed`);
+    if (elapsed) elapsed.textContent = formatElapsed(Date.now() - started);
+  }, 1000);
+  toolRuns.set(job, { started, files, timer });
+}
+
+function finishToolRun(job: ToolJob) {
+  const run = toolRuns.get(job);
+  if (run) window.clearInterval(run.timer);
+  toolRuns.delete(job);
+}
+
+function toolCanceled(error: unknown) {
+  return /(^|\s)Canceled\.?$/.test(errMessage(error));
+}
+
+function renderToolFailure(job: ToolJob, label: string, error: unknown) {
+  const target = toolTarget(job);
+  target.innerHTML = toolCanceled(error)
+    ? `<div class="tool-canceled">${escapeHtml(label)} canceled. Results from earlier runs were cleared.</div>`
+    : `<div class="error-card">${escapeHtml(errMessage(error))}</div>`;
+}
+
+window.dstoreqc.onToolProgress((event) => {
+  const run = toolRuns.get(event.job);
+  if (!run) return;
+  const line = toolTarget(event.job).querySelector<HTMLElement>(`[data-tool-job="${event.job}"] .tool-progress`);
+  if (!line) return;
+  line.textContent = event.progress
+    ? `Counting reads · ${describeCountProgress(event.progress, run.files || undefined)}`
+    : event.line.replace(/\s*\.{3,}$/, "…");
+});
+
+for (const job of ["links", "filter", "report"] as ToolJob[]) {
+  toolTarget(job).addEventListener("click", (event) => {
+    const button = (event.target as HTMLElement).closest<HTMLButtonElement>("[data-tool-cancel]");
+    if (!button || button.dataset.toolCancel !== job) return;
+    button.disabled = true;
+    const label = button.querySelector("span");
+    if (label) label.textContent = "Canceling…";
+    void window.dstoreqc.cancelTool(job);
+  });
+}
+
 // ---- Cross-links view ----
 async function runLinksTool() {
   if (!referenceFile) {
@@ -4215,8 +4324,7 @@ async function runLinksTool() {
   const primerLen = symmetricPrimerOrError(ui.linksResult, "Cross-links");
   if (primerLen == null) return;
   ui.linksRunButton.disabled = true;
-  ui.linksResult.classList.remove("empty-state");
-  ui.linksResult.innerHTML = `<div class="tool-loading">Counting cross-links…</div>`;
+  startToolRun("links", "Counting cross-links");
   const signature = inputSignature("links");
   try {
     const result = await window.dstoreqc.runLinks({
@@ -4225,11 +4333,15 @@ async function runLinksTool() {
       m: Number(ui.linksM.value),
       primerLen
     });
+    finishToolRun("links");
     renderLinksResult(result);
     runSignatures.links = signature;
     updateStaleNotes();
   } catch (error) {
-    ui.linksResult.innerHTML = `<div class="error-card">${escapeHtml(errMessage(error))}</div>`;
+    finishToolRun("links");
+    latestLinks = null;
+    updateChatContextChip();
+    renderToolFailure("links", "Cross-link count", error);
   } finally {
     ui.linksRunButton.disabled = false;
     renderIcons();
@@ -4265,8 +4377,7 @@ async function runFilterTool() {
   const primerLen = symmetricPrimerOrError(ui.filterResult, "Seq-Filter");
   if (primerLen == null) return;
   ui.filterRunButton.disabled = true;
-  ui.filterResult.classList.remove("empty-state");
-  ui.filterResult.innerHTML = `<div class="tool-loading">Filtering…</div>`;
+  startToolRun("filter", "Filtering entangled strands");
   try {
     const signature = inputSignature("filter");
     const result = await window.dstoreqc.runFilter({
@@ -4276,15 +4387,19 @@ async function runFilterTool() {
       primerLen,
       listFiltered: ui.filterListFiltered.checked
     });
+    finishToolRun("filter");
     renderFilterResult(result);
     runSignatures.filter = signature;
     updateStaleNotes();
   } catch (error) {
+    finishToolRun("filter");
+    latestFilter = null;
+    updateChatContextChip();
     filterOutput = "";
     filterSaveOutput = "";
     filterSaveDefaultName = "passed.fa";
     ui.filterSaveButton.disabled = true;
-    ui.filterResult.innerHTML = `<div class="error-card">${escapeHtml(errMessage(error))}</div>`;
+    renderToolFailure("filter", "Filtering", error);
   } finally {
     ui.filterRunButton.disabled = false;
     renderIcons();
@@ -4351,13 +4466,13 @@ async function generateReport() {
   ui.reportExportHtmlButton.disabled = true;
   ui.reportExportMdButton.disabled = true;
   reportNarrative = "";
-  ui.reportResult.classList.remove("empty-state");
-  ui.reportResult.innerHTML = `<div class="tool-loading">Generating diagnostics report…</div>`;
+  const ngsFiles = ui.reportIncludeReads.checked ? [...selectedFiles] : [];
+  startToolRun("report", ngsFiles.length ? `Generating report with ${formatNumber(ngsFiles.length)} read file${ngsFiles.length === 1 ? "" : "s"}` : "Generating diagnostics report", ngsFiles.length);
   try {
     const signature = inputSignature("report");
     const result = await window.dstoreqc.runReport({
       referenceFile,
-      ngsFiles: ui.reportIncludeReads.checked ? selectedFiles : [],
+      ngsFiles,
       k: appSettings.k,
       threads: appSettings.threads,
       readLength: appSettings.readLength,
@@ -4365,15 +4480,17 @@ async function generateReport() {
       linksM: Number(ui.reportLinksM.value),
       filterM: Number(ui.reportFilterM.value)
     });
+    finishToolRun("report");
     renderReport(result);
     runSignatures.report = signature;
     updateStaleNotes();
   } catch (error) {
+    finishToolRun("report");
     latestReport = null;
     ui.reportAiButton.disabled = true;
     ui.reportExportHtmlButton.disabled = true;
     ui.reportExportMdButton.disabled = true;
-    ui.reportResult.innerHTML = `<div class="error-card">${escapeHtml(errMessage(error))}</div>`;
+    renderToolFailure("report", "Report", error);
   } finally {
     ui.reportRunButton.disabled = false;
     renderIcons();
