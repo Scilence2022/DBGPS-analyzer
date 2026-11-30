@@ -31,6 +31,7 @@ jobs:
           timeout 180 python3 tests/test_bloom.py
           timeout 180 python3 tests/test_unified.py
           timeout 180 python3 tests/test_reports.py
+          timeout 180 python3 tests/test_inputs.py
 
   desktop:
     name: Desktop (typecheck + build)

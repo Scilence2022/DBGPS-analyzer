@@ -38,6 +38,7 @@ python3 tests/test_bloom.py
 python3 tests/test_unified.py
 python3 tests/test_reports.py
 python3 tests/test_decodability.py
+python3 tests/test_inputs.py
 
 echo
 echo "All tests passed."
