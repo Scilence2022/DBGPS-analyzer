@@ -3847,6 +3847,67 @@ kbd {
   color: var(--muted);
   padding: 12px 4px;
 }
+.tool-running {
+  display: grid;
+  gap: 6px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-strong);
+}
+.tool-running-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.tool-running-head strong {
+  font-size: 13px;
+  font-weight: 600;
+}
+.tool-elapsed {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.tool-cancel {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px;
+  padding: 0 10px;
+  white-space: nowrap;
+}
+.tool-cancel svg {
+  width: 14px;
+  height: 14px;
+  flex: 0 0 14px;
+}
+.tool-spinner {
+  flex: 0 0 auto;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 2px solid color-mix(in srgb, var(--accent) 25%, transparent);
+  border-top-color: var(--accent);
+  animation: trace-spin 0.8s linear infinite;
+}
+.tool-progress {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tool-canceled {
+  color: var(--muted);
+  padding: 12px 14px;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius);
+}
+@media (prefers-reduced-motion: reduce) {
+  .tool-spinner { animation: none; }
+}
 .error-card {
   border: 1px solid var(--red);
   border-radius: var(--radius);

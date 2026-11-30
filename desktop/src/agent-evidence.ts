@@ -1,9 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { createReadStream } from "node:fs";
-import { createInterface } from "node:readline";
 import { AGENT_LIMITS, compactAgentContext, type AgentBackend } from "./agent";
 import type { AgentEvidenceStatus, AgentSnapshot } from "./agent-types";
 import { analyzerScope, type AnalyzerScope } from "./analyzer-config";
+import { loadSequenceRecords, normalizeToFasta } from "./sequence-files";
 
 export const EVIDENCE_LIMITS = Object.freeze({ batchRows: 250000, cachedSequenceBases: 40000000 });
 
@@ -57,38 +56,14 @@ const DECODABILITY_TIMEOUT_MS = 600000;
 const WINDOW = 2;
 
 // Full designed sequences of the named strands, read from the reference the
-// predicate used (FASTA or FASTQ, first header word as the name).
+// predicate used: FASTA, FASTQ or a tab-delimited table, plain or gzip, named as
+// Batch QC and the kernel name them (first header word or first column).
 export async function readReferenceSequences(file: string, names: Set<string>, signal: AbortSignal): Promise<Map<string, string>> {
+  signal.throwIfAborted();
   const found = new Map<string, string>();
-  const stream = createReadStream(file, { encoding: "utf8" });
-  const lines = createInterface({ input: stream, crlfDelay: Infinity });
-  let name: string | null = null;
-  let parts: string[] = [];
-  let quality = false;
-  const keep = () => { if (name !== null && names.has(name) && !found.has(name)) found.set(name, parts.join("").toUpperCase()); };
-  try {
-    for await (const line of lines) {
-      signal.throwIfAborted();
-      if (line.startsWith(">") || (line.startsWith("@") && !quality)) {
-        keep();
-        if (found.size === names.size) break;
-        name = line.slice(1).trim().split(/\s+/)[0] || "";
-        parts = [];
-        quality = false;
-      } else if (line.startsWith("+") && name !== null && !quality) {
-        quality = true;
-      } else if (!quality) {
-        parts.push(line.trim());
-      } else {
-        quality = false;
-        keep();
-        name = null;
-      }
-    }
-    keep();
-  } finally {
-    lines.close();
-    stream.destroy();
+  for (const record of loadSequenceRecords(file)) {
+    if (names.has(record.name) && !found.has(record.name)) found.set(record.name, record.seq.toUpperCase());
+    if (found.size === names.size) break;
   }
   return found;
 }
@@ -363,8 +338,15 @@ export class AgentEvidenceStore {
       },
       evaluateDecoderSettings: async (settings, signal) => {
         const { result: { primerFront, indexLength, pathLength }, file } = cachedDecoder();
-        const command = decodabilityCommand({ primerFront, indexLength, pathLength }, settings, file);
-        const result = adoptDecodability(await query(command, signal, DECODABILITY_TIMEOUT_MS));
+        // The kernel reads FASTA/FASTQ only, so a table is converted for this query.
+        const reference = normalizeToFasta(file);
+        let payload: Record<string, unknown>;
+        try {
+          payload = await query(decodabilityCommand({ primerFront, indexLength, pathLength }, settings, reference.path), signal, DECODABILITY_TIMEOUT_MS);
+        } finally {
+          reference.cleanup();
+        }
+        const result = adoptDecodability(payload);
         const base = result.configs[0];
         return {
           ...scope,

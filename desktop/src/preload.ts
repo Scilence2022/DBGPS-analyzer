@@ -1,6 +1,7 @@
 import { contextBridge, ipcRenderer } from "electron";
 import type { AgentProgressEvent, AgentRun, AgentStatus, AgentTraceEvent } from "./agent-types";
 import type { AnalyzerConfig, AnalyzerScope, AnalyzerSummaryResult, SequenceSummaryResult } from "./analyzer-config";
+import type { CountProgress } from "./count-progress";
 
 type ProviderId =
   | "openai"
@@ -70,15 +71,6 @@ type SmKdKnRow = {
   ratio: number; coverage: number; total: number; paths: number; noise: number;
   exist: number; lost: number; sm: number; kd: number; kn: number;
 };
-type AnalyzerBatchRequest = {
-  strandsFile: string; ngsFiles: string[];
-  k?: number; threads?: number; readLength?: number;
-  minCov?: number; maxCov?: number; ratio?: number; maxR?: number; step?: number; skip?: number;
-};
-type AnalyzerBatchResult = {
-  command: string; stdout: string; stderr: string; code: number | null;
-  k: number; rows: SmKdKnRow[];
-};
 type InteractiveBatchRequest = { file: string; primerFront?: number; primerBack?: number };
 type DecodabilityRequest = {
   file: string; primerFront: number; indexLength: number; pathLength: number;
@@ -129,6 +121,10 @@ type ReportResult = {
   analyzer: { primerLen: number; rows: SmKdKnRow[]; headline: SmKdKnRow | null; command: string } | null;
 };
 
+// The CLI job behind each long-running view, for its Cancel button and progress line.
+export type ToolJob = "links" | "filter" | "report";
+type ToolProgressEvent = { job: ToolJob; line: string; progress: CountProgress | null };
+
 const api = {
   selectFiles: () => ipcRenderer.invoke("analyzer:selectFiles") as Promise<string[]>,
   buildAnalyzer: () => ipcRenderer.invoke("analyzer:build") as Promise<{ ok: boolean; log: string }>,
@@ -163,19 +159,21 @@ const api = {
   loadSecrets: () => ipcRenderer.invoke("secrets:load") as Promise<Record<string, string>>,
   saveSecrets: (map: Record<string, string>) =>
     ipcRenderer.invoke("secrets:save", map) as Promise<{ ok: boolean; encrypted: boolean }>,
-  parseSequences: (file: string) =>
-    ipcRenderer.invoke("sequence:parse", file) as Promise<Array<{ name: string; seq: string }>>,
   loadBatchSequence: (request: BatchSequenceRequest) =>
     ipcRenderer.invoke("sequence:batchRecord", request) as Promise<{ index: number; name: string; rawLength: number; analyzedLength: number; seq: string }>,
   runLinks: (request: LinksRequest) => ipcRenderer.invoke("links:run", request) as Promise<LinksResult>,
   runFilter: (request: FilterRequest) => ipcRenderer.invoke("filter:run", request) as Promise<FilterResult>,
-  runAnalyzerBatch: (request: AnalyzerBatchRequest) =>
-    ipcRenderer.invoke("analyzer:runBatch", request) as Promise<AnalyzerBatchResult>,
   runInteractiveBatch: (request: InteractiveBatchRequest) =>
     ipcRenderer.invoke("analyzer:runInteractiveBatch", request) as Promise<InteractiveBatchResult>,
   runDecodability: (request: DecodabilityRequest) =>
     ipcRenderer.invoke("analyzer:decodability", request) as Promise<DecodabilityResult>,
   runReport: (request: ReportRequest) => ipcRenderer.invoke("report:run", request) as Promise<ReportResult>,
+  cancelTool: (job: ToolJob) => ipcRenderer.invoke("tool:cancel", job) as Promise<{ canceled: boolean }>,
+  onToolProgress: (callback: (event: ToolProgressEvent) => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, payload: ToolProgressEvent) => callback(payload);
+    ipcRenderer.on("tool:progress", listener);
+    return () => ipcRenderer.removeListener("tool:progress", listener);
+  },
   saveFile: (request: { defaultName: string; content: string }) =>
     ipcRenderer.invoke("file:save", request) as Promise<{ saved: boolean; path?: string }>,
   onAnalyzerEvent: (callback: (payload: unknown) => void) => {

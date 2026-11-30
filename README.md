@@ -189,6 +189,33 @@ dstoreqc kernel [options] <NGS files>
 - `STR.ratio_ranges`: Aggregated minimum and maximum ratios tracked.
 - `STR.SmKdKn`: Complete tab-delimited table of calculated $S_m$, $K_d$, and $K_n$ metrics.
 
+#### Damaged inputs and progress
+
+Counting stops with an error, never with partial results, when a read or strand
+file is truncated (an interrupted copy of a `.gz` file), its gzip data is corrupt,
+or a FASTQ record's quality and sequence lengths differ. The message names the
+file, the reason and how many records were read before it:
+
+```text
+Error: could not read NGS file run2.fq.gz: unexpected end of file (truncated gzip?) after 1904331 reads
+```
+
+`analyze`, `decodability` and `report` exit with status 1 (a report then writes no
+output file). The kernel reports a damaged startup file as one JSON `error` line
+before exiting, and a damaged `addFile` as an `error` response while it keeps
+serving; the reads before the error are then already in the index, so restart it
+without that file. A `batch` response over a damaged strand file adds an
+`inputError` field to the rows it could read.
+
+While counting, stderr shows each file's start, a `reads so far` line every five
+seconds on long files, and a closing total:
+
+```text
+Counting NGS file 1 ......
+Counting NGS file 1: 12582912 reads so far
+Counted NGS file 1: 20000000 reads, 3000000000 bases
+```
+
 #### Interactive Kernel Protocol
 
 `kernel` accepts `-k`, `-t`, `-L`, and the Bloom options. Ratio grids, coverage
@@ -307,9 +334,15 @@ The **Inputs** bar above the views is shared by every tab, so each file and para
 | **k-mer, Threads, Read length** | The Interactive kernel and the Report (k-mer also Cross-links and Seq-Filter) |
 | **Primer trim** (front / back) | Batch QC, Cross-links, Seq-Filter, Report |
 
+Encoded sequences may be FASTA, FASTQ or tab-delimited, each optionally gzip-compressed; compression is recognised by its content, not the file name. Every view, including **Predict decoding** and the agent's decoder tools, reads them the same way, so strand names agree between Batch QC rows, decoder verdicts and the CSV. Parsed records are cached per file until it changes, so opening a strand's profile does not re-read the library.
+
 Inputs a view does not use are dimmed but stay editable, and the bar collapses to a one-line summary. Parameters (not file paths) persist across sessions. The kernel pill shows what the running kernel was loaded with; if k, threads, or read length are changed afterwards it turns amber, because Interactive and Batch QC keep using the loaded index until the kernel is restarted. A result becomes stale when the inputs it depends on change after it ran, and its panel says so.
 
 Each view keeps only its own options: cross-link threshold `m`, filter threshold and output mode, and whether the Report includes the reads.
+
+#### Long-running work
+
+While the kernel counts reads, the status bar and kernel pill show the file and the number of reads counted so far. Cross-links, Seq-Filter and Report show what the C tool is doing, the elapsed time and a **Cancel** button that stops the process. Startup, added read files and these jobs are stopped only after a long silence (two, five and ten minutes without progress), not after a fixed total time, so a large read set can take as long as it needs. If the kernel cannot read a file, Batch QC and Interactive show the reason, for example a truncated gzip, instead of an exit code. Closing the app stops any job still running.
 
 #### Primer trimming
 

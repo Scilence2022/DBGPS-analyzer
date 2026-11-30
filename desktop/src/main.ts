@@ -1,13 +1,13 @@
 import { app, BrowserWindow, dialog, ipcMain, nativeTheme, safeStorage, shell, type OpenDialogOptions, type IpcMainInvokeEvent } from "electron";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync, chmodSync, unlinkSync, statSync } from "node:fs";
-import { gunzipSync } from "node:zlib";
-import { tmpdir } from "node:os";
+import { existsSync, readFileSync, readdirSync, writeFileSync, chmodSync, statSync } from "node:fs";
 import path from "node:path";
 import { parseCombinedReport, parseReferenceResult, filterOutput } from "./reference-results";
-import { AnalyzerQueryQueue, validateReadOnlyCommand } from "./analyzer-queue";
+import { AnalyzerQueryQueue, validateReadOnlyCommand, type EnqueueOptions } from "./analyzer-queue";
+import { LineSplitter, isHeartbeatLine, parseCountProgress } from "./count-progress";
 import { AgentEvidenceStore, adoptDecodability, decodabilityCommand, type DecoderLayout, type DecoderSetting } from "./agent-evidence";
 import { describeNetworkFailure } from "./net-errors";
+import { loadSequenceRecords, normalizeToFasta, type SeqRecord } from "./sequence-files";
 import { AGENT_LIMITS, agentToolAvailability, runReadOnlyAgent } from "./agent";
 import { requestAgentTurn } from "./agent-providers";
 import type { AgentRun, AgentStatus } from "./agent-types";
@@ -120,7 +120,10 @@ const repoRoot = app.isPackaged ? process.resourcesPath : path.resolve(__dirname
 const dstoreqcPath = path.join(repoRoot, "dstoreqc");
 const MAX_ANALYZER_STDOUT_LINE_BYTES = 64 * 1024 * 1024;
 const INTERACTIVE_BATCH_CHUNK_SIZE = 250;
-const ADD_FILE_TIMEOUT_MS = 300000;
+// Both limits measure silence, not total time: counting reports progress on
+// stderr every few seconds, so only a kernel that has stopped working trips them.
+const STARTUP_IDLE_MS = 120000;
+const ADD_FILE_IDLE_MS = 300000;
 
 const providerDefinitions: Record<ProviderId, ProviderDefinition> = {
   openai: {
@@ -382,12 +385,19 @@ function runMake(target = "dstoreqc"): Promise<string> {
   });
 }
 
+// Every C source and header the Makefile can compile, found on disk so a new
+// header (such as dstoreqc_decodability.h) cannot leave a stale binary running.
 function toolSources() {
-  return [
-    "dstoreqc.c", "dstoreqc_cli.h", "dstoreqc_analyzer.c", "dstoreqc_reference.c", "dstoreqc_report.c", "dstoreqc_report.h",
-    "dstoreqc_core.h", "khashl.h", "kseq.h", "ketopt.h", "kthread.c", "kthread.h", "Makefile",
-    "vendor/bfc/bbf.c", "vendor/bfc/bbf.h"
-  ].map((file) => path.join(repoRoot, file));
+  const sourcesIn = (directory: string) => {
+    try {
+      return readdirSync(path.join(repoRoot, directory))
+        .filter((file) => /\.[ch]$/.test(file))
+        .map((file) => path.join(repoRoot, directory, file));
+    } catch {
+      return [];
+    }
+  };
+  return [...sourcesIn("."), ...sourcesIn(path.join("vendor", "bfc")), path.join(repoRoot, "Makefile")];
 }
 
 function needsBuild(binName: string) {
@@ -495,12 +505,17 @@ class AnalyzerSession {
 
     return new Promise((resolve, reject) => {
       let settled = false;
-      const timeout = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        reject(new Error("Analyzer did not become ready within 120 seconds."));
-        this.stop();
-      }, 120000);
+      let timeout: ReturnType<typeof setTimeout> | undefined;
+      const armWatchdog = () => {
+        clearTimeout(timeout);
+        timeout = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          reject(new Error(`Analyzer reported no progress for ${STARTUP_IDLE_MS / 1000} seconds while loading reads, so it was stopped.`));
+          this.stop();
+        }, STARTUP_IDLE_MS);
+      };
+      armWatchdog();
 
       const handleFailure = (error: Error) => {
         clearTimeout(timeout);
@@ -562,8 +577,11 @@ class AnalyzerSession {
         }
       }, handleFailure);
 
+      const stderrLines = new LineSplitter();
       this.child.stderr.on("data", (chunk: Buffer) => {
-        sendWindow("analyzer:event", { kind: "stderr", line: chunk.toString() });
+        if (!settled) armWatchdog();
+        this.queue.touch();
+        for (const line of stderrLines.push(chunk.toString())) this.forwardStderr(line);
       });
 
       this.child.on("error", (error) => {
@@ -576,6 +594,7 @@ class AnalyzerSession {
       });
 
       this.child.on("close", (code) => {
+        for (const line of stderrLines.flush()) this.forwardStderr(line);
         reference.cleanup();
         this.ready = false;
         clearTimeout(timeout);
@@ -591,7 +610,14 @@ class AnalyzerSession {
     });
   }
 
-  query(command: string, timeoutMs = 60000, signal?: AbortSignal) {
+  // Progress lines drive the status bar; the periodic heartbeat stays out of the log.
+  private forwardStderr(line: string) {
+    const progress = parseCountProgress(line);
+    if (progress && session === this) sendWindow("analyzer:event", { kind: "countProgress", ...progress });
+    if (!isHeartbeatLine(line)) sendWindow("analyzer:event", { kind: "stderr", line });
+  }
+
+  query(command: string, timeoutMs = 60000, signal?: AbortSignal, options?: EnqueueOptions) {
     if (!this.child || !this.ready || this.child.killed) {
       throw new Error("Analyzer is not running.");
     }
@@ -599,7 +625,7 @@ class AnalyzerSession {
     const normalized = command.trim();
     if (!normalized) throw new Error("Query command is empty.");
 
-    return this.queue.enqueue((callback) => this.child!.stdin.write(`${normalized}\n`, callback), timeoutMs, signal);
+    return this.queue.enqueue((callback) => this.child!.stdin.write(`${normalized}\n`, callback), timeoutMs, signal, options);
   }
 
   async addFiles(files: string[]) {
@@ -612,7 +638,7 @@ class AnalyzerSession {
 
     let latest: AnalyzerSummaryResult | null = null;
     for (const file of normalized) {
-      const payload = await this.query(`addFile ${file}`, ADD_FILE_TIMEOUT_MS);
+      const payload = await this.query(`addFile ${file}`, ADD_FILE_IDLE_MS, undefined, { idle: true });
       const typed = payload as { type?: string; message?: string };
       if (typed.type === "error") {
         throw new Error(typed.message || `Failed to count ${file}`);
@@ -1357,131 +1383,84 @@ function abortAllAiStreams() {
 // reuses one reference-library index for cross-links and filtering.
 // --------------------------------------------------------------------------- #
 type ToolRunResult = { code: number | null; stdout: string; stderr: string; command: string };
+type ToolJob = "links" | "filter" | "report";
+type ToolRunOptions = { job?: ToolJob; idleTimeoutMs?: number };
 
-function runTool(binPath: string, args: string[], timeoutMs = 600000): Promise<ToolRunResult> {
+// One running CLI process per view, so its Cancel button and progress line know
+// which process they belong to.
+const activeTools = new Map<ToolJob, { child: ChildProcessWithoutNullStreams; cancel: () => void }>();
+
+// The limit measures silence, not total time: a report that counts many reads
+// prints progress every few seconds and may run for as long as it needs.
+function runTool(binPath: string, args: string[], options: ToolRunOptions = {}): Promise<ToolRunResult> {
+  const { job, idleTimeoutMs = 600000 } = options;
+  if (job) activeTools.get(job)?.cancel();
   return new Promise((resolve, reject) => {
     const child = spawn(binPath, args, { cwd: repoRoot });
-    let stdout = "";
-    let stderr = "";
-    const timer = setTimeout(() => {
+    const stdout: Buffer[] = [];
+    const stderr: Buffer[] = [];
+    const lines = new LineSplitter();
+    let failure: Error | null = null;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const stopWith = (error: Error) => {
+      if (failure) return;
+      failure = error;
       child.kill();
-      reject(new Error(`${path.basename(binPath)} timed out after ${Math.round(timeoutMs / 1000)}s.`));
-    }, timeoutMs);
-    child.stdout.on("data", (chunk: Buffer) => { stdout += chunk.toString(); });
-    child.stderr.on("data", (chunk: Buffer) => { stderr += chunk.toString(); });
-    child.on("error", (error) => { clearTimeout(timer); reject(error); });
-    child.on("close", (code) => {
+    };
+    const arm = () => {
       clearTimeout(timer);
-      resolve({ code, stdout, stderr, command: `${path.basename(binPath)} ${args.join(" ")}` });
+      timer = setTimeout(() => stopWith(new Error(
+        `${path.basename(binPath)} reported no progress for ${Math.round(idleTimeoutMs / 1000)} s and was stopped.`
+      )), idleTimeoutMs);
+    };
+    const entry = { child, cancel: () => stopWith(Object.assign(new Error("Canceled."), { canceled: true })) };
+    if (job) activeTools.set(job, entry);
+    arm();
+    child.stdout.on("data", (chunk: Buffer) => { stdout.push(chunk); arm(); });
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderr.push(chunk);
+      arm();
+      if (!job) return;
+      for (const line of lines.push(chunk.toString())) {
+        if (line.trim()) sendWindow("tool:progress", { job, line: line.trim(), progress: parseCountProgress(line) });
+      }
+    });
+    const finish = () => {
+      clearTimeout(timer);
+      if (job && activeTools.get(job) === entry) activeTools.delete(job);
+    };
+    child.on("error", (error) => { finish(); reject(error); });
+    child.on("close", (code) => {
+      finish();
+      if (failure) {
+        reject(failure);
+        return;
+      }
+      // Decode once at the end so a multi-byte name split across chunks survives.
+      resolve({
+        code, stdout: Buffer.concat(stdout).toString("utf8"), stderr: Buffer.concat(stderr).toString("utf8"),
+        command: `${path.basename(binPath)} ${args.join(" ")}`
+      });
     });
   });
 }
 
+function cancelTool(job: unknown) {
+  const entry = typeof job === "string" ? activeTools.get(job as ToolJob) : undefined;
+  if (!entry) return { canceled: false };
+  entry.cancel();
+  return { canceled: true };
+}
+
+function stopAllTools() {
+  for (const entry of activeTools.values()) entry.cancel();
+}
+
 // --------------------------------------------------------------------------- #
-// Sequence file parsing. Two input formats are supported across the app:
-//   1. FASTA (">name\nACGT...") / FASTQ ("@name\n...").
-//   2. Tab-delimited "Head-Index<TAB>DNA" tables, one record per line. An
-//      optional header row (whose DNA column is not a DNA string) is skipped.
-// The CLI tools read FASTA/FASTQ via kseq, so tab-delimited reference inputs are
-// transparently converted to a temporary FASTA before a tool is invoked.
+// Encoded-sequence files (FASTA, FASTQ or tab-delimited, optionally gzip) are
+// read through ./sequence-files: parsed records are cached per file, and tables
+// become a temporary FASTA before a C tool or the kernel reads them.
 // --------------------------------------------------------------------------- #
-type SeqRecord = { name: string; seq: string };
-
-const DNA_LINE_RE = /^[ACGTNacgtn]+$/;
-
-function readSeqFileText(file: string): string {
-  const raw = readFileSync(file);
-  const data = file.endsWith(".gz") ? gunzipSync(raw) : raw;
-  return data.toString("latin1");
-}
-
-// First non-empty line starts with ">" — a FASTA file we can read here.
-function startsWithFasta(text: string): boolean {
-  for (const line of text.split("\n")) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    return trimmed.startsWith(">");
-  }
-  return true;
-}
-
-// First non-empty line starts with ">" or "@" — a file the CLI tools read
-// directly (FASTA or FASTQ); it must not be treated as tab-delimited.
-function isCliReadable(text: string): boolean {
-  for (const line of text.split("\n")) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    return trimmed.startsWith(">") || trimmed.startsWith("@");
-  }
-  return true;
-}
-
-function parseFastaText(text: string): SeqRecord[] {
-  const records: SeqRecord[] = [];
-  let name = "";
-  let seq: string[] = [];
-  const flush = () => {
-    if (name) records.push({ name, seq: seq.join("") });
-    seq = [];
-  };
-  for (const rawLine of text.split("\n")) {
-    const line = rawLine.replace(/\r$/, "");
-    if (line.startsWith(">")) {
-      flush();
-      name = line.slice(1).trim().split(/\s+/)[0] || `seq${records.length + 1}`;
-    } else if (name) {
-      seq.push(line.trim());
-    }
-  }
-  flush();
-  return records;
-}
-
-function parseTabDelimitedText(text: string): SeqRecord[] {
-  const records: SeqRecord[] = [];
-  for (const rawLine of text.split("\n")) {
-    const line = rawLine.replace(/\r$/, "").trim();
-    if (!line) continue;
-    const cols = line.split("\t").map((c) => c.trim());
-    // The DNA column is the last column that looks like a DNA string; the first
-    // column is the record name. Header rows have no DNA column and are skipped.
-    let dnaIdx = -1;
-    for (let i = cols.length - 1; i >= 0; i--) {
-      if (cols[i] && DNA_LINE_RE.test(cols[i])) { dnaIdx = i; break; }
-    }
-    if (dnaIdx < 0) continue;
-    const rawName = cols[0] && dnaIdx !== 0 ? cols[0] : `seq${records.length + 1}`;
-    records.push({ name: rawName.replace(/\s+/g, "_"), seq: cols[dnaIdx].toUpperCase() });
-  }
-  return records;
-}
-
-function parseSequenceRecords(file: string): SeqRecord[] {
-  const text = readSeqFileText(file);
-  return startsWithFasta(text) ? parseFastaText(text) : parseTabDelimitedText(text);
-}
-
-// Convert a tab-delimited reference file to a temporary FASTA so the FASTA/FASTQ
-// CLI tools can consume it. FASTA/FASTQ inputs pass through unchanged.
-type NormalizedInput = { path: string; cleanup: () => void };
-
-function normalizeToFasta(file: string, primerFront = 0, primerBack = 0): NormalizedInput {
-  const text = readSeqFileText(file);
-  const needsTrim = primerFront > 0 || primerBack > 0;
-  if (isCliReadable(text) && !needsTrim) return { path: file, cleanup: () => {} };
-  const records = isCliReadable(text) ? parseFastaText(text) : parseTabDelimitedText(text);
-  if (records.length === 0) throw new Error(`No sequences found in ${path.basename(file)}.`);
-  const fasta = records.map((r) => {
-    const seq = needsTrim ? r.seq.slice(primerFront, primerBack > 0 ? r.seq.length - primerBack : undefined) : r.seq;
-    return `>${r.name}\n${seq}`;
-  }).join("\n") + "\n";
-  const stamp = `${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
-  const safeBase = path.basename(file).replace(/[^\w.-]/g, "_");
-  const out = path.join(tmpdir(), `dstoreqc-${safeBase}-${stamp}.fa`);
-  writeFileSync(out, fasta, "utf8");
-  return { path: out, cleanup: () => { try { unlinkSync(out); } catch { /* best effort */ } } };
-}
-
 type LinksRequest = { file: string; k?: number; m?: number; primerLen?: number };
 async function runLinks(req: LinksRequest) {
   if (!req || !req.file) throw new Error("Select an encoded sequence file for cross-link analysis.");
@@ -1492,7 +1471,7 @@ async function runLinks(req: LinksRequest) {
   const norm = normalizeToFasta(req.file);
   try {
     const args = ["links", "--json", "-k", String(k), "-m", String(m), "-p", String(primerLen), "--", norm.path];
-    const result = await runTool(dstoreqcPath, args);
+    const result = await runTool(dstoreqcPath, args, { job: "links" });
     if (result.code !== 0) throw new Error(result.stderr || "Cross-link analysis failed.");
     const summary = JSON.parse(result.stdout) as { crossLinks: number };
     const command = result.command.replace(norm.path, req.file);
@@ -1513,7 +1492,7 @@ async function runFilter(req: FilterRequest) {
   const norm = normalizeToFasta(req.file);
   try {
     const args = ["filter", "--json", "-k", String(k), "-m", String(m), "-p", String(primerLen), "--", norm.path];
-    const result = await runTool(dstoreqcPath, args);
+    const result = await runTool(dstoreqcPath, args, { job: "filter" });
     if (result.code !== 0) throw new Error(result.stderr || "Sequence filtering failed.");
     const summary = parseReferenceResult(result.stdout);
     const command = result.command.replace(norm.path, req.file);
@@ -1527,31 +1506,6 @@ async function runFilter(req: FilterRequest) {
   }
 }
 
-type SmKdKnRow = {
-  ratio: number; coverage: number; total: number; paths: number; noise: number;
-  exist: number; lost: number; sm: number; kd: number; kn: number;
-};
-
-function parseSmKdKn(stdout: string): SmKdKnRow[] {
-  const rows: SmKdKnRow[] = [];
-  for (const line of stdout.split("\n")) {
-    if (!line.includes("\t") || line.startsWith("Ratio")) continue;
-    const f = line.split("\t");
-    if (f.length < 10 || !/^[-\d.]/.test(f[0])) continue;
-    rows.push({
-      ratio: Number(f[0]), coverage: Number(f[1]), total: Number(f[2]), paths: Number(f[3]),
-      noise: Number(f[4]), exist: Number(f[5]), lost: Number(f[6]),
-      sm: Number(f[7]), kd: Number(f[8]), kn: Number(f[9])
-    });
-  }
-  return rows;
-}
-
-type AnalyzerBatchRequest = {
-  strandsFile: string; ngsFiles: string[];
-  k?: number; threads?: number; readLength?: number;
-  minCov?: number; maxCov?: number; ratio?: number; maxR?: number; step?: number; skip?: number;
-};
 type InteractiveBatchRequest = { file: string; primerFront?: number; primerBack?: number };
 type BatchSequenceRequest = { file: string; index: number; primerFront?: number; primerBack?: number };
 
@@ -1565,32 +1519,6 @@ function sliceAnalyzedSequence(record: SeqRecord, primerFront: number, primerBac
 function invalidDnaBase(seq: string) {
   const match = /[^ACGT]/.exec(seq);
   return match ? { base: match[0], position: match.index + 1 } : null;
-}
-
-async function runAnalyzerBatch(req: AnalyzerBatchRequest) {
-  if (!req || !req.strandsFile) throw new Error("Select an encoded sequence file.");
-  const ngsFiles = Array.isArray(req.ngsFiles) ? req.ngsFiles.filter((f) => typeof f === "string" && f) : [];
-  if (ngsFiles.length === 0) throw new Error("Select at least one NGS reads file.");
-  await ensureBuilt("dstoreqc");
-  const k = toPositiveInt(req.k, 31, 1, 31);
-  const threads = toPositiveInt(req.threads, 3, 1, 64);
-  const readLength = toPositiveInt(req.readLength, 200, k, 100000);
-  const args = ["analyze", "-k", String(k), "-t", String(threads), "-L", String(readLength)];
-  if (req.minCov != null) args.push("-c", String(toPositiveInt(req.minCov, 0, 0, 1 << 20)));
-  if (req.maxCov != null) args.push("-C", String(toPositiveInt(req.maxCov, 0, 0, 1 << 20)));
-  if (req.ratio != null && Number.isFinite(Number(req.ratio))) args.push("-r", String(Number(req.ratio)));
-  if (req.maxR != null && Number.isFinite(Number(req.maxR))) args.push("-R", String(Number(req.maxR)));
-  if (req.step != null && Number.isFinite(Number(req.step))) args.push("-I", String(Number(req.step)));
-  if (req.skip != null) args.push("-s", String(toPositiveInt(req.skip, 0, 0, 1 << 20)));
-  const norm = normalizeToFasta(req.strandsFile);
-  try {
-    args.push("--", norm.path, ...ngsFiles);
-    const result = await runTool(dstoreqcPath, args);
-    const command = result.command.replace(norm.path, req.strandsFile);
-    return { ...result, command, k, rows: parseSmKdKn(result.stdout) };
-  } finally {
-    norm.cleanup();
-  }
 }
 
 async function runInteractiveBatch(req: InteractiveBatchRequest) {
@@ -1608,7 +1536,7 @@ async function runInteractiveBatch(req: InteractiveBatchRequest) {
   const rows: InteractiveBatchRow[] = [];
   const queries: Array<{ row: InteractiveBatchRow; seq: string }> = [];
 
-  const records = parseSequenceRecords(req.file);
+  const records = loadSequenceRecords(req.file);
   records.forEach((record, index) => {
     const { raw, seq, analyzedLength } = sliceAnalyzedSequence(record, primerFront, primerBack);
     const row: InteractiveBatchRow = {
@@ -1686,7 +1614,14 @@ async function runDecodability(req: DecodabilityRequest) {
     extraStep: Boolean(req.extraStep)
   };
   abortAgentRuns();
-  const payload = await currentSession.query(decodabilityCommand(layout, [setting], req.file), 600000);
+  // The kernel reads FASTA/FASTQ only; a tab-delimited table would yield no strands.
+  const norm = normalizeToFasta(req.file);
+  let payload: unknown;
+  try {
+    payload = await currentSession.query(decodabilityCommand(layout, [setting], norm.path), 600000);
+  } finally {
+    norm.cleanup();
+  }
   const stale = session !== currentSession || agentEvidence.getDatasetVersion() !== datasetVersion;
   if (stale) throw new Error("Dataset changed; stale decoder readiness result discarded.");
   const message = (payload as { type?: string; message?: string }).type === "error" ? (payload as { message?: string }).message : null;
@@ -1702,7 +1637,7 @@ async function loadBatchSequence(req: BatchSequenceRequest) {
   const index = toPositiveInt(req.index, 0, 0, Number.MAX_SAFE_INTEGER);
   const primerFront = toPositiveInt(req.primerFront, 0, 0, 100000);
   const primerBack = toPositiveInt(req.primerBack, 0, 0, 100000);
-  const records = parseSequenceRecords(req.file);
+  const records = loadSequenceRecords(req.file);
   const record = records[index];
   if (!record) throw new Error(`No sequence found at row ${index + 1}.`);
   const raw = record.seq.replace(/\s+/g, "");
@@ -1736,7 +1671,7 @@ async function runReport(req: ReportRequest) {
     const args = ["report", "--format", "json", "-k", String(k), "-p", String(primerLen),
       "--links-threshold", String(linksM), "--filter-max-links", String(filterM),
       "-t", String(threads), "-L", String(readLength), "--", norm.path, ...ngsFiles];
-    const result = await runTool(dstoreqcPath, args);
+    const result = await runTool(dstoreqcPath, args, { job: "report" });
     if (result.code !== 0) throw new Error(result.stderr || "Diagnostics report failed.");
     const payload = parseCombinedReport(result.stdout);
     const reference = payload.reference;
@@ -1913,18 +1848,13 @@ app.whenReady().then(() => {
   ipcMain.handle("secrets:load", async () => loadSecrets());
   ipcMain.handle("secrets:save", async (_event, map: Record<string, string>) => saveSecrets(map));
 
-  ipcMain.handle("sequence:parse", async (_event, file: string) => {
-    if (!file || typeof file !== "string") throw new Error("No sequence file provided.");
-    return parseSequenceRecords(file);
-  });
-
   ipcMain.handle("links:run", async (_event, request: LinksRequest) => runLinks(request));
   ipcMain.handle("filter:run", async (_event, request: FilterRequest) => runFilter(request));
-  ipcMain.handle("analyzer:runBatch", async (_event, request: AnalyzerBatchRequest) => runAnalyzerBatch(request));
   ipcMain.handle("analyzer:runInteractiveBatch", async (_event, request: InteractiveBatchRequest) => runInteractiveBatch(request));
   ipcMain.handle("analyzer:decodability", async (_event, request: DecodabilityRequest) => runDecodability(request));
   ipcMain.handle("sequence:batchRecord", async (_event, request: BatchSequenceRequest) => loadBatchSequence(request));
   ipcMain.handle("report:run", async (_event, request: ReportRequest) => runReport(request));
+  ipcMain.handle("tool:cancel", async (_event, job: unknown) => cancelTool(job));
 
   ipcMain.handle("file:save", async (_event, request: { defaultName?: string; content?: string }) => {
     const options = { defaultPath: request?.defaultName || "dstoreqc-report.html" };
@@ -1941,6 +1871,7 @@ app.whenReady().then(() => {
 
 app.on("window-all-closed", () => {
   session?.stop();
+  stopAllTools();
   if (process.platform !== "darwin") app.quit();
 });
 

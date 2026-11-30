@@ -3,6 +3,15 @@ type Pending = {
   reject: (error: unknown) => void;
   cleanup: () => void;
   timer: ReturnType<typeof setTimeout>;
+  timeoutMs: number;
+  idle: boolean;
+};
+
+export type EnqueueOptions = {
+  // The timeout measures silence rather than total time: touch() restarts it
+  // while this request is at the head of the queue. Counting a large read file
+  // can take far longer than any fixed limit, but it reports progress.
+  idle?: boolean;
 };
 
 export function validateReadOnlyCommand(command: unknown): asserts command is string {
@@ -18,7 +27,13 @@ export class AnalyzerQueryQueue {
 
   constructor(private readonly onFatalTimeout: (error: Error) => void) {}
 
-  enqueue(write: (callback: (error?: Error | null) => void) => void, timeoutMs: number, signal?: AbortSignal) {
+  private expire = () => {
+    const error = new Error("Analyzer query timed out; session stopped to prevent stale-response attribution.");
+    this.failAll(error);
+    this.onFatalTimeout(error);
+  };
+
+  enqueue(write: (callback: (error?: Error | null) => void) => void, timeoutMs: number, signal?: AbortSignal, options: EnqueueOptions = {}) {
     if (signal?.aborted) return Promise.reject(signal.reason);
     if (this.pending.length >= 1024) return Promise.reject(new Error("Analyzer request queue is full."));
     return new Promise<unknown>((resolve, reject) => {
@@ -27,11 +42,7 @@ export class AnalyzerQueryQueue {
       const abort = () => reject(signal?.reason || new Error("Analyzer query canceled."));
       const item: Pending = {
         resolve, reject, cleanup: () => signal?.removeEventListener("abort", abort),
-        timer: setTimeout(() => {
-          const error = new Error("Analyzer query timed out; session stopped to prevent stale-response attribution.");
-          this.failAll(error);
-          this.onFatalTimeout(error);
-        }, timeoutMs)
+        timer: setTimeout(this.expire, timeoutMs), timeoutMs, idle: options.idle === true
       };
       this.pending.push(item);
       signal?.addEventListener("abort", abort, { once: true });
@@ -42,6 +53,15 @@ export class AnalyzerQueryQueue {
       };
       try { write(failed); } catch (error) { failed(error instanceof Error ? error : new Error("Analyzer write failed.")); }
     });
+  }
+
+  // The kernel answers in order, so only the head request can be making progress.
+  touch() {
+    const head = this.pending[0];
+    if (!head?.idle) return false;
+    clearTimeout(head.timer);
+    head.timer = setTimeout(this.expire, head.timeoutMs);
+    return true;
   }
 
   complete(payload: unknown) {
