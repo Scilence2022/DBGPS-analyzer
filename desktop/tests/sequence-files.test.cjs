@@ -40,7 +40,7 @@ test("format sniffing reads only the head of a large gzip file", () => {
   const { write } = scratch();
   let state = 7;
   const base = () => "ACGT"[((state = (state * 1103515245 + 12345) & 0x7fffffff) >>> 16) % 4];
-  const body = Array.from({ length: 4000 }, (_, i) => `seq${i}\t${Array.from({ length: 200 }, base).join("")}`).join("\n");
+  const body = Array.from({ length: 20000 }, (_, i) => `seq${i}\t${Array.from({ length: 200 }, base).join("")}`).join("\n");
   const file = write("big.tsv.gz", gzipSync(body));
   assert.ok(fs.statSync(file).size > 64 * 1024, "the fixture is larger than the sniffed head");
   assert.equal(files.sniffSequenceFormat(file), "table");
